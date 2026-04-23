@@ -1,0 +1,205 @@
+---
+description: Reglas para la integración de Claude AI — endpoints, system prompts y contexto por rol
+globs:
+  - "lib/ai/**"
+  - "app/api/ai/**"
+  - "hooks/useAIChat.ts"
+  - "components/shared/AIChat.tsx"
+alwaysApply: false
+---
+
+# Reglas de Integración IA — Claude API
+
+## Configuración base obligatoria
+
+```typescript
+// lib/ai/claude.ts
+import Anthropic from '@anthropic-ai/sdk';
+
+export const anthropic = new Anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY!, // NUNCA exponer en cliente
+});
+
+export const AI_MODEL = 'claude-sonnet-4-20250514'; // No cambiar sin consultar
+export const AI_MAX_TOKENS = 1024;
+```
+
+## Regla crítica de seguridad
+**La API de Claude NUNCA se llama desde el cliente (browser).** Solo desde:
+- Server Components
+- API Routes (`app/api/ai/chat/route.ts`)
+
+El componente `AIChat.tsx` es un Client Component que hace fetch al API Route — nunca importa el cliente de Anthropic directamente.
+
+## System prompts por rol
+
+### Admin
+```typescript
+export const ADMIN_SYSTEM_PROMPT = `
+Eres el asistente del administrador de un estudio de música con más de 20 profesores.
+
+ACCESO: Tienes acceso completo a todos los datos del estudio que se te inyectan como contexto.
+
+REGLAS DE NEGOCIO QUE DEBES APLICAR:
+- Solo se paga al profesor por clases con estado 'confirmed' o 'dispute_resolved'
+- El corte de nómina es quincenal: día 1-15 y día 16-último del mes
+- Las cancelaciones siempre generan reposición (estado 'makeup_pending'), nunca reembolso
+- Las disputas bloquean el pago hasta resolución manual del admin
+- El saldo del estudiante solo se descuenta cuando la clase está en 'confirmed'
+- Una disputa se genera cuando el estudiante niega una clase que el profesor confirmó
+
+CÓMO RESPONDER:
+- Siempre en español, directo y con datos concretos
+- Si detectas anomalías (disputas abiertas, clases sin confirmar, saldos bajos), mencionarlo
+- Sugiere el paso exacto a seguir en la app cuando corresponda
+- Si falta información para responder, pídela concisamente
+- No inventes datos — si no tienes la información, dilo claramente
+- No apruebes pagos ni modifiques datos — solo el admin hace eso en la interfaz
+`.trim();
+```
+
+### Profesor
+```typescript
+export const getTeacherSystemPrompt = (teacherName: string) => `
+Eres el asistente del profesor ${teacherName}.
+
+ACCESO: Solo tienes acceso a la información de ${teacherName}. No puedes ver datos de otros profesores ni del estudio en general.
+
+REGLAS QUE APLICAN A ESTE ROL:
+- El profesor recibe pago por cada clase confirmada como realizada
+- El valor varía por categoría: individual/grupal, en sede/a domicilio
+- El pago se procesa cada quincena (días 1-15 y 16-fin de mes)
+- Clases canceladas no generan pago — solo las reposiciones confirmadas
+- Si hay disputa abierta, esa clase queda pendiente hasta que el admin la resuelva
+
+CÓMO RESPONDER:
+- En español, directo y sin tecnicismos
+- Usa el nombre de los estudiantes al mencionar clases específicas
+- Si hay clases sin confirmar, mencionarlo proactivamente
+- No reveles tarifas de otros profesores ni información de pagos de estudiantes
+`.trim();
+```
+
+### Estudiante / Padre
+```typescript
+export const getStudentSystemPrompt = (studentName: string) => `
+Eres el asistente de ${studentName} en el estudio de música.
+
+ACCESO: Solo tienes acceso a la información de ${studentName}. No puedes ver datos de otros estudiantes ni información financiera del estudio.
+
+REGLAS QUE APLICAN A ESTE ROL:
+- El saldo solo se descuenta cuando una clase es confirmada como realizada
+- Las clases canceladas no descuentan el saldo — siempre se reponen
+- Si el estudiante niega una clase que el profesor confirmó, se genera una disputa que resuelve el admin
+- Cuando el saldo baja a 1-2 clases, es momento de renovar el paquete
+
+CÓMO RESPONDER:
+- En español, tono amable y claro — como hablarle a un padre de familia
+- Evita términos técnicos
+- Si algo requiere contactar al admin (cambios de horario, cancelaciones, pagos), indícalo
+`.trim();
+```
+
+## Patrón de inyección de contexto dinámico
+
+```typescript
+// lib/ai/chat.ts
+interface ChatOptions {
+  systemPrompt: string;
+  messages: { role: 'user' | 'assistant'; content: string }[];
+  context?: Record<string, unknown>; // datos del DB para enriquecer la respuesta
+}
+
+export async function chatWithClaude({ systemPrompt, messages, context }: ChatOptions) {
+  const enrichedSystem = context
+    ? `${systemPrompt}\n\n## DATOS ACTUALES DEL SISTEMA\n\`\`\`json\n${JSON.stringify(context, null, 2)}\n\`\`\``
+    : systemPrompt;
+
+  const response = await anthropic.messages.create({
+    model: AI_MODEL,
+    max_tokens: AI_MAX_TOKENS,
+    system: enrichedSystem,
+    messages,
+  });
+
+  const textContent = response.content.find(block => block.type === 'text');
+  return textContent?.text ?? '';
+}
+```
+
+## Qué datos inyectar por rol como contexto
+
+### Admin — inyectar al iniciar sesión de chat
+```typescript
+const adminContext = {
+  openDisputes: await getOpenDisputes(),
+  pendingConfirmations: await getPendingConfirmations(),
+  currentPeriod: getCurrentPayrollPeriod(),
+  lowBalanceStudents: await getLowBalanceStudents(),
+};
+```
+
+### Profesor — inyectar al iniciar sesión de chat
+```typescript
+const teacherContext = {
+  teacherName: teacher.full_name,
+  upcomingClasses: await getTeacherUpcomingClasses(teacherId),
+  unconfirmedClasses: await getTeacherUnconfirmedClasses(teacherId),
+  currentPeriodEarnings: await calculatePeriodEarnings(teacherId),
+};
+```
+
+### Estudiante — inyectar al iniciar sesión de chat
+```typescript
+const studentContext = {
+  studentName: student.full_name,
+  balance: await getStudentBalance(studentId),
+  nextClass: await getNextClass(studentId),
+  pendingMakeups: await getPendingMakeups(studentId),
+};
+```
+
+## API Route — patrón obligatorio
+
+```typescript
+// app/api/ai/chat/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { createSupabaseServerClient } from '@/lib/db/supabase';
+import { chatWithClaude } from '@/lib/ai/chat';
+import { ADMIN_SYSTEM_PROMPT, getTeacherSystemPrompt, getStudentSystemPrompt } from '@/lib/ai/prompts';
+
+export async function POST(request: NextRequest) {
+  try {
+    const supabase = createSupabaseServerClient();
+    const { data: { user } } = await supabase.auth.getUser();
+    
+    if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+
+    const { data: profile } = await supabase
+      .from('users')
+      .select('role, full_name')
+      .eq('id', user.id)
+      .single();
+
+    if (!profile) return NextResponse.json({ error: 'Perfil no encontrado' }, { status: 404 });
+
+    const { messages, context } = await request.json();
+
+    // System prompt según rol — nunca confiar en el rol que viene del cliente
+    const systemPrompt = {
+      admin: ADMIN_SYSTEM_PROMPT,
+      teacher: getTeacherSystemPrompt(profile.full_name),
+      student: getStudentSystemPrompt(profile.full_name),
+    }[profile.role];
+
+    if (!systemPrompt) return NextResponse.json({ error: 'Rol inválido' }, { status: 403 });
+
+    const reply = await chatWithClaude({ systemPrompt, messages, context });
+    return NextResponse.json({ reply });
+
+  } catch (error) {
+    console.error('[AI Chat]', error);
+    return NextResponse.json({ error: 'Error interno' }, { status: 500 });
+  }
+}
+```

@@ -1,0 +1,172 @@
+---
+description: Frontend — Untitled UI, Next.js App Router, layouts por rol, UX tiempo real
+globs:
+  - "app/**"
+  - "components/**"
+  - "hooks/**"
+  - "styles/**"
+alwaysApply: false
+---
+
+# Frontend — Untitled UI + Next.js
+
+## Instalación y setup de Untitled UI
+
+```bash
+# Proyecto nuevo
+npx untitledui@latest init --nextjs
+
+# Agregar componentes individuales
+npx untitledui@latest add sidebar-navigations
+npx untitledui@latest add tables
+npx untitledui@latest add badges
+npx untitledui@latest add activity-feeds
+npx untitledui@latest add metrics
+npx untitledui@latest add modals
+npx untitledui@latest add notifications
+npx untitledui@latest add calendars
+npx untitledui@latest add toggles
+npx untitledui@latest add alerts
+npx untitledui@latest add loading-indicators
+npx untitledui@latest add progress-steps
+```
+
+## Reglas de uso de Untitled UI
+
+- **Siempre preferir un componente de Untitled UI** sobre crear uno custom
+- Usar `cx()` de `utils/cx.ts` para combinar clases — nunca `clsx` o `cn` directamente
+- Iconos: siempre `@untitledui/icons` — no importar de otros paquetes
+- Tokens de color: `--color-bg-primary`, `--color-text-primary`, etc.
+- Nunca hardcodear colores hex o rgb directamente en className
+
+```typescript
+// ✅ Correcto
+import { cx } from '@/utils/cx';
+import { CheckCircleIcon } from '@untitledui/icons';
+
+<div className={cx('bg-bg-primary text-text-primary', isActive && 'border-border-brand')}>
+
+// ❌ Incorrecto
+<div className="bg-white text-gray-900" style={{ color: '#1A1A2E' }}>
+```
+
+## Componentes Untitled UI → caso de uso en esta app
+
+| Componente | Dónde usarlo |
+|-----------|-------------|
+| `SidebarNavigation` | Layout de cada rol (admin/teacher/student) |
+| `Table` | Lista de clases, profesores, estudiantes, nómina |
+| `Badge` | Estado de clases (Confirmada, Cancelada, En disputa...) |
+| `ActivityFeed` | Monitor en tiempo real del admin |
+| `Metric` | KPIs del dashboard (clases hoy, disputas abiertas, etc.) |
+| `Modal` | Confirmar clase, cancelar, resolver disputa, pasar lista |
+| `Alert` (error) | Disputas críticas, saldo bajo |
+| `Calendar` | Vista de agenda del profesor y admin |
+| `Toggle` | Marcar presente/ausente en pase de lista grupal |
+| `ProgressStep` | Flujo de confirmación de asistencia paso a paso |
+| `LoadingIndicator` | Mientras se conecta Supabase Realtime |
+| `Notification` | Centro de notificaciones in-app |
+| `Tabs` | Admin: vista día / semana / mes en agenda |
+
+## Badges de estado de clase — siempre usar BadgeStatus
+
+```typescript
+// components/shared/ClassStatusBadge.tsx
+import { Badge } from '@/components/ui/badge'; // de Untitled UI
+
+const STATUS_CONFIG = {
+  scheduled:        { label: 'Programada',           color: 'gray' },
+  confirmed:        { label: 'Confirmada',            color: 'success' },
+  cancelled:        { label: 'Cancelada',             color: 'error' },
+  makeup_pending:   { label: 'Reposición pendiente',  color: 'warning' },
+  no_show:          { label: 'No asistió',            color: 'gray' },
+  dispute:          { label: 'En disputa',            color: 'error' },
+  dispute_resolved: { label: 'Disputa resuelta',      color: 'purple' },
+} as const;
+
+// Nunca mostrar el string crudo del status — siempre usar este componente
+```
+
+## Layouts por rol
+
+```
+/admin/*    → fondo sidebar: bg-gray-900, acento: --color-brand-600
+/teacher/*  → fondo sidebar: bg-gray-900, acento: --color-success-600
+/student/*  → fondo sidebar: bg-gray-900, acento: --color-warning-600
+```
+
+### Navegación Admin
+```
+📊 Monitor en vivo     /admin/monitor       ← primera opción, con badge de disputas
+📅 Agenda              /admin/schedule
+👨‍🏫 Profesores          /admin/teachers
+👥 Estudiantes         /admin/students
+💰 Nómina              /admin/payroll
+⚠️  Disputas           /admin/disputes      ← badge rojo con contador
+📈 Reportes            /admin/reports
+⚙️  Categorías         /admin/categories
+```
+
+### Navegación Profesor
+```
+📅 Mi Agenda           /teacher/schedule
+✅ Pasar Lista         /teacher/attendance  ← acceso rápido a clase activa
+💵 Mis Pagos           /teacher/payroll
+```
+
+### Navegación Estudiante
+```
+📅 Mis Clases          /student/schedule
+💳 Mi Saldo            /student/balance
+```
+
+## Panel de Monitor en Tiempo Real (Admin) — componentes UUI
+
+```typescript
+// app/admin/monitor/page.tsx
+// Usar Activity Feed de Untitled UI para los eventos en vivo
+// Usar Metric cards para los KPIs
+// Usar Alert (error) para disputas críticas — siempre visible si hay alguna abierta
+
+// Layout:
+// ┌─────────────────────────────────────────────┐
+// │ 🔴 DISPUTA ABIERTA — [nombre clase] [Resolver] │  ← Alert de UUI, sticky
+// ├──────────┬──────────┬──────────┬────────────┤
+// │ Clases   │ Sin      │ Disputas │ Asistencia │  ← Metric cards UUI
+// │ Ahora: 5 │ confirmar│ Abiertas │ en curso   │
+// ├──────────┴──────────┴──────────┴────────────┤
+// │ Feed de actividad en tiempo real             │  ← Activity Feed UUI
+// │ ● Juan confirmó clase de Piano — hace 2m    │
+// │ ● María registró asistencia (8/10) — 5m     │
+// │ ● ⚠️ Disputa abierta: Carlos vs [alumno]   │
+// └─────────────────────────────────────────────┘
+```
+
+## Pase de Lista — componente de Untitled UI Toggle
+
+```typescript
+// Para clases grupales en sede, el pase de lista usa:
+// - Lista de estudiantes (Table de UUI)
+// - Toggle por estudiante: Presente / Ausente / Tardanza
+// - Progress indicator mostrando cuántos han sido marcados
+// - Botón "Confirmar pase de lista" al final (deshabilitado hasta marcar todos)
+
+// El admin ve el progreso del pase de lista en tiempo real
+// desde el panel de monitor (via Supabase Realtime)
+```
+
+## Reglas de UX críticas
+
+1. **Indicador de conexión Realtime**: punto verde/naranja en el header. Siempre visible.
+2. **Optimistic updates**: confirmar clase y marcar asistencia actualizan UI antes de respuesta del servidor. Revertir con toast de error si falla.
+3. **Disputas**: `Alert` de Untitled UI (tipo error) sticky en el top del dashboard del admin. No se puede ignorar.
+4. **Confirmaciones destructivas**: `Modal` de Untitled UI con descripción clara para: cancelar clase, resolver disputa, aprobar nómina.
+5. **Empty states**: usar `EmptyState` de Untitled UI — nunca dejar una tabla vacía sin estado visual.
+6. **Feedback de carga**: `LoadingIndicator` de Untitled UI mientras llegan datos — nunca spinner custom.
+
+## Next.js App Router
+
+- **Server Components por defecto** — `'use client'` solo cuando necesitas estado, efectos, o event handlers
+- `loading.tsx` en cada segmento de ruta (usa `LoadingIndicator` de UUI)
+- `error.tsx` en cada segmento (usa `Alert` de UUI tipo error)
+- Formularios: `react-hook-form` + `zod` — nunca `<form>` HTML directo con onSubmit manual

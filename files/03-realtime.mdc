@@ -1,0 +1,259 @@
+---
+description: Tiempo real con Supabase Realtime — confirmaciones, asistencia y monitoreo en vivo
+globs:
+  - "lib/realtime/**"
+  - "hooks/use*Realtime*"
+  - "hooks/use*Live*"
+  - "components/**/Live*"
+  - "components/**/Realtime*"
+  - "app/**/monitor/**"
+alwaysApply: false
+---
+
+# Tiempo Real — Supabase Realtime
+
+## Por qué es el núcleo del sistema
+El monitoreo en tiempo real es la feature más importante de esta app.
+El admin debe ver en vivo: qué clases están pasando ahora, cuáles fueron confirmadas,
+quién faltó, y si hay una disputa abierta — sin refrescar la página.
+El profesor debe confirmar asistencia y ver el estado de sus clases en vivo.
+
+## Arquitectura de Realtime
+
+```typescript
+// lib/realtime/client.ts
+import { createSupabaseBrowserClient } from '@/lib/db/supabase';
+
+// Canal para el admin — escucha TODOS los cambios
+export function createAdminChannel() {
+  const supabase = createSupabaseBrowserClient();
+  return supabase
+    .channel('admin-monitor')
+    .on('postgres_changes',
+      { event: '*', schema: 'public', table: 'scheduled_classes' },
+      (payload) => handleClassChange(payload)
+    )
+    .on('postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'attendance_records' },
+      (payload) => handleAttendanceChange(payload)
+    )
+    .subscribe();
+}
+
+// Canal para el profesor — solo sus clases
+export function createTeacherChannel(teacherId: string) {
+  const supabase = createSupabaseBrowserClient();
+  return supabase
+    .channel(`teacher-${teacherId}`)
+    .on('postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'scheduled_classes',
+        filter: `teacher_id=eq.${teacherId}`,
+      },
+      (payload) => handleClassChange(payload)
+    )
+    .subscribe();
+}
+
+// Canal para el estudiante — solo sus clases
+export function createStudentChannel(studentId: string) {
+  const supabase = createSupabaseBrowserClient();
+  return supabase
+    .channel(`student-${studentId}`)
+    .on('postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'scheduled_classes',
+        filter: `student_id=eq.${studentId}`,
+      },
+      (payload) => handleClassChange(payload)
+    )
+    .on('postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'attendance_records',
+        filter: `student_id=eq.${studentId}`,
+      },
+      (payload) => handleAttendanceChange(payload)
+    )
+    .subscribe();
+}
+```
+
+## Hook principal de tiempo real
+
+```typescript
+// hooks/useRealtimeClasses.ts
+'use client';
+import { useEffect, useState, useCallback } from 'react';
+import { createSupabaseBrowserClient } from '@/lib/db/supabase';
+import type { ScheduledClass } from '@/types/business';
+
+interface UseRealtimeClassesOptions {
+  role: 'admin' | 'teacher' | 'student';
+  userId: string;
+  initialData: ScheduledClass[];
+}
+
+export function useRealtimeClasses({ role, userId, initialData }: UseRealtimeClassesOptions) {
+  const [classes, setClasses] = useState<ScheduledClass[]>(initialData);
+  const [lastEvent, setLastEvent] = useState<string | null>(null);
+
+  const handleUpdate = useCallback((payload: unknown) => {
+    const { eventType, new: newRecord, old: oldRecord } = payload as {
+      eventType: 'INSERT' | 'UPDATE' | 'DELETE';
+      new: ScheduledClass;
+      old: ScheduledClass;
+    };
+
+    setClasses(prev => {
+      switch (eventType) {
+        case 'INSERT':
+          return [...prev, newRecord];
+        case 'UPDATE':
+          return prev.map(c => c.id === newRecord.id ? newRecord : c);
+        case 'DELETE':
+          return prev.filter(c => c.id !== oldRecord.id);
+        default:
+          return prev;
+      }
+    });
+
+    // Para el activity feed del admin
+    setLastEvent(`${eventType}:${newRecord?.id ?? oldRecord?.id}`);
+  }, []);
+
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    const filter = role === 'admin'
+      ? undefined
+      : role === 'teacher'
+        ? `teacher_id=eq.${userId}`
+        : `student_id=eq.${userId}`;
+
+    const channel = supabase
+      .channel(`classes-${role}-${userId}`)
+      .on('postgres_changes',
+        { event: '*', schema: 'public', table: 'scheduled_classes', filter },
+        handleUpdate
+      )
+      .subscribe();
+
+    return () => { supabase.removeChannel(channel); };
+  }, [role, userId, handleUpdate]);
+
+  return { classes, lastEvent };
+}
+```
+
+## Tabla de asistencia — clases grupales en sede
+
+```typescript
+// Tabla nueva requerida para asistencia granular
+// attendance_records — un registro por estudiante por clase
+
+/*
+id              uuid PRIMARY KEY
+class_id        uuid REFERENCES scheduled_classes(id)
+student_id      uuid REFERENCES users(id)
+status          text CHECK (status IN ('present', 'absent', 'late', 'pending'))
+marked_by       uuid REFERENCES users(id)   -- quien marcó (profesor o admin)
+marked_at       timestamptz
+notes           text                         -- ej: "llegó 15 min tarde"
+created_at      timestamptz DEFAULT now()
+UNIQUE(class_id, student_id)
+*/
+
+// Hook para el pase de lista en tiempo real
+export function useAttendanceSession(classId: string) {
+  const [records, setRecords] = useState<AttendanceRecord[]>([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Escucha cambios en tiempo real mientras el profesor pasa lista
+  useEffect(() => {
+    const supabase = createSupabaseBrowserClient();
+    const channel = supabase
+      .channel(`attendance-${classId}`)
+      .on('postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'attendance_records',
+          filter: `class_id=eq.${classId}`,
+        },
+        (payload) => {
+          // Actualización optimista — el admin ve el pase de lista en vivo
+          setRecords(prev => {
+            const existing = prev.findIndex(r => r.id === payload.new.id);
+            if (existing >= 0) {
+              return prev.map((r, i) => i === existing ? payload.new : r);
+            }
+            return [...prev, payload.new];
+          });
+        }
+      )
+      .subscribe();
+
+    return () => { supabase.removeChannel(channel); };
+  }, [classId]);
+
+  return { records, isSubmitting, setRecords };
+}
+```
+
+## Panel de monitoreo en vivo (Admin)
+
+```typescript
+// Qué debe mostrar el panel de monitoreo del admin en tiempo real:
+
+interface LiveMonitorData {
+  classesNow: ScheduledClass[];          // clases que están pasando en este momento
+  pendingConfirmations: number;          // clases de hace <2h sin confirmar
+  openDisputes: ScheduledClass[];        // disputas activas (alerta crítica)
+  attendanceInProgress: {               // pases de lista en curso
+    classId: string;
+    teacherName: string;
+    totalStudents: number;
+    markedSoFar: number;
+  }[];
+  recentActivity: ActivityEvent[];       // últimos 20 eventos
+}
+
+// La UI usa el componente Activity Feed de Untitled UI
+// para mostrar los eventos en tiempo real con timestamps relativos
+```
+
+## Componente de Pase de Lista (Profesor)
+
+```
+Flujo visual esperado:
+1. Profesor ve botón "Iniciar clase" → abre la sesión
+2. Aparece lista de estudiantes con toggle Present/Absent/Late
+3. Cada toggle actualiza attendance_records en tiempo real
+4. Admin puede ver el progreso del pase de lista en su monitor
+5. Cuando termina → "Confirmar pase de lista" → procesa todos los estados
+6. Mensaje de confirmación + resumen (X presentes, Y ausentes)
+```
+
+## Reglas obligatorias de Realtime
+
+1. **Siempre limpiar canales** en el `return` del `useEffect` — `supabase.removeChannel(channel)`
+2. **Nunca suscribirse al mismo canal dos veces** — usa un nombre de canal único por instancia
+3. **El estado inicial siempre viene del servidor** (Server Component) — Realtime solo actualiza deltas
+4. **Optimistic updates** para acciones del usuario (confirmar, marcar asistencia) — revertir si hay error
+5. **Loading skeleton** de Untitled UI mientras se establece la conexión Realtime
+6. **Indicador de conexión** visible en el header — verde si conectado, naranja si reconectando
+
+## Eventos Realtime que disparan notificaciones push
+
+| Evento DB | Notificación | Receptor | Canal |
+|-----------|-------------|----------|-------|
+| clase → `confirmed` | "Clase confirmada por [profesor]" | Estudiante | in-app |
+| clase → `cancelled` | "Clase cancelada — se agendará reposición" | Estudiante + Profesor | in-app + WhatsApp |
+| clase → `dispute` | "⚠️ DISPUTA ABIERTA — requiere atención" | Admin | in-app (crítico) |
+| attendance_record INSERT | "Asistencia registrada" | Admin (monitor) | in-app |
+| clase → `makeup_pending` | "Reposición pendiente de agendar" | Admin | in-app |

@@ -1,0 +1,79 @@
+---
+description: Reglas core del proyecto — stack, TypeScript, convenciones generales
+alwaysApply: true
+---
+
+# Estudio de Música — Reglas Core
+
+## Identidad del proyecto
+Aplicación web SaaS de gestión para un estudio de música con 20+ profesores.
+Tres actores: Admin (control total), Profesor (ejecutor, vista propia), Estudiante (consumidor, vista propia).
+El objetivo principal es transparencia de información entre los tres roles y cálculo automático de nómina quincenal.
+
+## Stack obligatorio
+- **Framework:** Next.js 14+ con App Router — nunca Pages Router
+- **Lenguaje:** TypeScript estricto (`strict: true` en tsconfig)
+- **Estilos:** Tailwind CSS + shadcn/ui — no instalar otras librerías de UI sin consultar
+- **Base de datos:** Supabase (PostgreSQL) + Supabase Auth + Supabase Realtime
+- **ORM:** Prisma
+- **IA:** Anthropic Claude API (`claude-sonnet-4-20250514`) — nunca OpenAI
+- **Email:** Resend
+- **WhatsApp:** Twilio
+- **Deploy:** Vercel
+- **Package manager:** npm
+
+## Reglas de TypeScript
+- **Cero `any`** — siempre. Si no sabes el tipo, usa `unknown` y haz type narrowing
+- Exportaciones nombradas (`export const`) — nunca `export default` salvo en page.tsx y layout.tsx de Next.js
+- Todas las funciones async deben tener `try/catch` explícito
+- Tipos de dominio en `types/business.ts`, tipos de DB en `types/database.ts`
+- Nunca inferir tipos desde la DB en el frontend — siempre importar desde `types/`
+
+## Reglas de arquitectura
+- **Server Components por defecto** — solo agregar `'use client'` cuando sea estrictamente necesario
+- **Toda validación crítica va en el servidor** — nunca confiar solo en validación del frontend
+- **Toda lógica de negocio va en `lib/business/`** — los API routes solo orquestan, no calculan
+- **Máximo 150 líneas por archivo** — si se supera, dividir en módulos
+- Nunca hardcodear valores de negocio (tarifas, períodos, límites) — van en DB o env vars
+
+## Reglas de naming
+- Archivos de componentes: PascalCase (`ClassStatusBadge.tsx`)
+- Archivos de utilidades/lib: camelCase (`payroll-calculator.ts`)
+- Variables y funciones: camelCase
+- Constantes globales: UPPER_SNAKE_CASE
+- Tablas de DB: snake_case plural (`scheduled_classes`, `teacher_payroll`)
+- Columnas de DB: snake_case (`created_at`, `teacher_id`)
+
+## Reglas de seguridad
+- **Row Level Security (RLS) obligatorio** en todas las tablas de Supabase
+- Nunca exponer `SUPABASE_SERVICE_ROLE_KEY` en el cliente
+- Nunca exponer `ANTHROPIC_API_KEY` en el cliente
+- Todo acceso a datos sensibles (nómina, pagos) solo desde Server Components o API Routes
+- Siempre validar el rol del usuario en el servidor antes de devolver datos
+
+## Reglas de error handling
+```typescript
+// ✅ Correcto
+async function confirmClass(classId: string): Promise<{ success: boolean; error?: string }> {
+  try {
+    // lógica
+    return { success: true };
+  } catch (error) {
+    console.error('[confirmClass]', error);
+    return { success: false, error: 'No se pudo confirmar la clase' };
+  }
+}
+
+// ❌ Incorrecto — nunca dejar errores sin manejar
+async function confirmClass(classId: string) {
+  // lógica sin try/catch
+}
+```
+
+## Cuándo preguntar antes de actuar
+- Si una decisión de arquitectura no está cubierta en estas reglas
+- Si instalar una librería nueva parece necesario
+- Si una regla de negocio es ambigua
+- Si un archivo superaría las 150 líneas
+
+**Nunca inventes comportamiento de negocio. Si no está documentado, pregunta.**

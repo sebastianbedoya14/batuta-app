@@ -1,0 +1,109 @@
+---
+description: Reglas de negocio del estudio de música — fuente de verdad para lógica de dominio
+alwaysApply: true
+---
+
+# Reglas de Negocio — Estudio de Música
+
+## Estados de una clase y transiciones válidas
+
+```typescript
+// Estos son los ÚNICOS estados válidos y las ÚNICAS transiciones permitidas
+const CLASS_STATUS = {
+  scheduled:        ['confirmed', 'cancelled', 'no_show'],
+  confirmed:        ['dispute'],           // solo si estudiante niega
+  cancelled:        ['makeup_pending'],
+  makeup_pending:   ['scheduled'],         // cuando admin agenda la reposición
+  no_show:          [],                    // estado final
+  dispute:          ['dispute_resolved'],  // solo admin puede resolver
+  dispute_resolved: [],                    // estado final
+} as const;
+
+// Nunca implementes una transición que no esté en este mapa
+```
+
+## Qué genera pago al profesor
+- **Solo** clases en estado `confirmed` o `dispute_resolved` (con resolución favorable)
+- Clases `cancelled`, `no_show`, `dispute` o `makeup_pending` → NO generan pago
+- Las clases de reposición (`class_type = 'makeup'`) se pagan igual que regulares cuando están `confirmed`
+- El valor a pagar es el `teacher_rate` de la categoría de servicio **al momento de la clase** (snapshot)
+
+## Qué descuenta del saldo del estudiante
+- **Solo** clases en estado `confirmed`
+- Una cancelación NO descuenta — el estudiante no pierde la clase, se repone
+- Alerta de saldo bajo: cuando quedan ≤ 2 clases en el paquete activo
+
+## Reglas de cancelación
+```typescript
+const CANCELLATION_RULES = {
+  admin:   'puede cancelar cualquier clase siempre',
+  teacher: 'puede registrar cancelación — notifica al admin automáticamente',
+  student: 'no puede cancelar directamente — debe solicitarlo al admin',
+
+  resultado: {
+    pago_profesor:    'ninguno',
+    saldo_estudiante: 'no se descuenta',
+    estado_nuevo:     'makeup_pending',
+    notificar:        ['admin', 'teacher', 'student'],
+  }
+} as const;
+```
+
+## Ciclo de nómina quincenal
+- **Corte 1:** día 1 al 15 de cada mes
+- **Corte 2:** día 16 al último día del mes
+- Solo se incluyen clases con estado `confirmed` o `dispute_resolved`
+- Las clases en `dispute` se excluyen hasta resolución — se liquidan en el siguiente período
+- Al cerrar el período, el sistema genera el resumen automáticamente
+- El admin revisa, aprueba y registra el pago manualmente
+- El profesor recibe notificación cuando el pago es registrado
+
+## Modelos actuales y futuros (el sistema debe soportar ambos simultáneamente)
+
+### Cobro al estudiante
+| Modelo | Estado | Descripción |
+|--------|--------|-------------|
+| `package` | **Actual** | Paquete prepagado de N clases. Descuenta al confirmar. |
+| `monthly` | **Futuro** | Mensualidad fija. N clases incluidas por mes. No acumulan. |
+
+### Pago al profesor
+| Modelo | Estado | Descripción |
+|--------|--------|-------------|
+| `per_class` | **Actual** | Valor fijo por clase confirmada según categoría |
+| `fixed_salary` | **Futuro** | Salario fijo mensual, el registro de clases sigue siendo obligatorio |
+
+## Categorías de servicio
+Cada clase pertenece a una categoría que define:
+- `student_price`: lo que paga el estudiante
+- `teacher_rate`: lo que recibe el profesor
+- `format`: `individual` o `group`
+- `modality`: `in_studio` o `at_home`
+- `discipline`: ej. `piano`, `vocal`, `guitarra`
+
+Las categorías son configurables por el admin — nunca hardcodearlas en el código.
+
+## Flujo de disputa
+1. Profesor confirma clase → estado `confirmed`
+2. Estudiante marca como NO realizada → estado cambia a `dispute`
+3. Sistema notifica al admin con prioridad crítica
+4. Admin investiga y resuelve → estado `dispute_resolved`
+5. Admin define si la clase se paga al profesor o no
+
+## Permisos por rol (resumen)
+| Acción | Admin | Profesor | Estudiante |
+|--------|-------|----------|------------|
+| Crear/editar clases | ✅ | ❌ | ❌ |
+| Confirmar clase realizada | ✅ | ✅ | ❌ (solo ver) |
+| Marcar clase como no realizada | ✅ | ✅ | ✅ |
+| Registrar cancelación | ✅ | ✅ (notifica admin) | ❌ |
+| Agendar reposición | ✅ | ❌ | ❌ |
+| Ver nómina propia | ✅ (todas) | ✅ (solo la suya) | ❌ |
+| Resolver disputas | ✅ | ❌ | ❌ |
+| Configurar categorías | ✅ | ❌ | ❌ |
+
+## Audit log obligatorio
+Registrar en `audit_log` cuando:
+- Una clase cambia de estado
+- Se aprueba o registra un pago de nómina
+- Se resuelve una disputa
+- Se crea o modifica una categoría de servicio

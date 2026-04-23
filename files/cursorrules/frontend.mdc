@@ -1,0 +1,113 @@
+---
+description: Reglas de frontend — Next.js App Router, componentes, layouts por rol y UX
+globs:
+  - "app/**"
+  - "components/**"
+  - "hooks/**"
+alwaysApply: false
+---
+
+# Reglas de Frontend
+
+## Next.js App Router
+- **Server Components por defecto** — agrega `'use client'` solo cuando necesites: useState, useEffect, event handlers del browser, o hooks de terceros
+- Las páginas de datos pesados van en Server Components con `async/await` directo
+- Usa `loading.tsx` en cada segmento de ruta para Suspense automático
+- Usa `error.tsx` en cada segmento para manejo de errores por ruta
+
+## Rutas protegidas por rol
+```
+/admin/*    → role = 'admin'   (sidebar azul oscuro #1B4F8A)
+/teacher/*  → role = 'teacher' (sidebar verde oscuro #1A5C38)
+/student/*  → role = 'student' (sidebar naranja #B84A0E)
+/login      → público — redirige a dashboard si ya hay sesión
+```
+
+El middleware en `middleware.ts` protege estas rutas — nunca duplicar esta lógica en los componentes.
+
+## Paleta de colores por rol
+```typescript
+export const ROLE_COLORS = {
+  admin: {
+    sidebar: '#1B4F8A',
+    accent: '#2E86C1',
+    badge: 'bg-blue-700 text-white',
+  },
+  teacher: {
+    sidebar: '#1A5C38',
+    accent: '#27AE60',
+    badge: 'bg-green-700 text-white',
+  },
+  student: {
+    sidebar: '#B84A0E',
+    accent: '#E67E22',
+    badge: 'bg-orange-600 text-white',
+  },
+} as const;
+```
+
+## Componentes de estado de clase
+Siempre usar `ClassStatusBadge` para mostrar el estado de una clase — nunca strings crudos.
+
+```typescript
+// Estado → color + label en español
+const CLASS_STATUS_DISPLAY = {
+  scheduled:        { label: 'Programada',          color: 'bg-gray-100 text-gray-700' },
+  confirmed:        { label: 'Confirmada',           color: 'bg-green-100 text-green-700' },
+  cancelled:        { label: 'Cancelada',            color: 'bg-red-100 text-red-700' },
+  makeup_pending:   { label: 'Reposición pendiente', color: 'bg-yellow-100 text-yellow-700' },
+  no_show:          { label: 'No asistió',           color: 'bg-gray-200 text-gray-600' },
+  dispute:          { label: 'En disputa',           color: 'bg-orange-100 text-orange-700' },
+  dispute_resolved: { label: 'Disputa resuelta',     color: 'bg-purple-100 text-purple-700' },
+} as const;
+```
+
+## Reglas de formularios
+- Nunca usar el elemento `<form>` de HTML directamente — usar `react-hook-form` con shadcn/ui Form
+- Validación con `zod` en todos los formularios
+- Siempre deshabilitar el botón de submit mientras se está procesando (`isPending`)
+- Mostrar errores inline junto al campo, no solo en toast
+
+## Navegación por rol
+
+### Admin (`/admin/*`)
+```
+Dashboard → /admin/dashboard
+Profesores → /admin/teachers
+Estudiantes → /admin/students
+Agenda → /admin/schedule
+Nómina → /admin/payroll
+Disputas → /admin/disputes   (badge con contador de disputas abiertas)
+Reportes → /admin/reports
+Categorías → /admin/categories
+```
+
+### Profesor (`/teacher/*`)
+```
+Mi Agenda → /teacher/schedule
+Mis Pagos → /teacher/payroll
+```
+
+### Estudiante (`/student/*`)
+```
+Mis Clases → /student/schedule
+Mi Saldo → /student/balance
+```
+
+## Componente AIChat
+- Siempre flotante en esquina inferior derecha, disponible en todas las rutas del rol
+- Al abrir, carga el contexto del usuario via API Route (no en el componente)
+- Muestra indicador de escritura mientras espera respuesta
+- Guarda el historial de la sesión en estado local (no persiste entre sesiones)
+- En mobile: ocupa pantalla completa al abrirse
+
+## Reglas de UX críticas
+- **Confirmaciones destructivas:** cualquier acción que cambie el estado de una clase a `cancelled` o `dispute` requiere diálogo de confirmación con shadcn/ui `AlertDialog`
+- **Feedback inmediato:** toda acción del usuario debe mostrar un estado de carga en menos de 100ms (spinner o skeleton)
+- **Optimistic updates:** para confirmar clase, actualizar la UI antes de que responda el servidor — revertir si hay error
+- **Disputas:** siempre mostrar banner visible en el dashboard del admin cuando hay disputas abiertas
+
+## Accesibilidad mínima requerida
+- Todos los botones con acción deben tener `aria-label` descriptivo
+- Colores de estado nunca solos — siempre acompañados de texto o ícono
+- Formularios con `label` asociado a cada input via `htmlFor`

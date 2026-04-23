@@ -1,0 +1,314 @@
+---
+description: Base de datos — esquema completo, Supabase, Prisma, RLS
+globs:
+  - "prisma/**"
+  - "supabase/**"
+  - "lib/db/**"
+  - "types/database.ts"
+alwaysApply: false
+---
+
+# Base de Datos — Esquema Completo
+
+## Tablas del sistema
+
+```
+users                    → todos los usuarios con su rol
+teacher_profiles         → datos extra del profesor
+student_profiles         → datos extra del estudiante
+service_categories       → categorías de clase con precios
+scheduled_classes        → el corazón: cada clase con su estado
+attendance_records       → asistencia granular por estudiante por clase (NUEVA)
+class_group_enrollments  → qué estudiantes están inscritos en qué clase grupal (NUEVA)
+class_packages           → paquetes de clases prepagados
+monthly_plans            → planes de mensualidad (modelo futuro)
+payroll_periods          → períodos quincenales
+teacher_payroll          → liquidación por profesor por período
+teacher_payroll_detail   → detalle clase a clase (con snapshots)
+notifications            → cola de notificaciones
+audit_log                → historial de cambios críticos
+```
+
+## Esquema SQL completo
+
+```sql
+-- USUARIOS BASE
+CREATE TABLE users (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email         text UNIQUE NOT NULL,
+  full_name     text NOT NULL,
+  phone         text,
+  role          text CHECK (role IN ('admin', 'teacher', 'student')) NOT NULL,
+  avatar_url    text,
+  is_active     boolean DEFAULT true,
+  created_at    timestamptz DEFAULT now(),
+  updated_at    timestamptz DEFAULT now()
+);
+
+-- PERFILES DE PROFESOR
+CREATE TABLE teacher_profiles (
+  id                uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  bio               text,
+  instruments       text[],
+  payment_model     text CHECK (payment_model IN ('per_class', 'fixed_salary')) DEFAULT 'per_class',
+  fixed_salary      numeric(10,2),
+  bank_name         text,
+  bank_account      text,
+  bank_account_type text,
+  id_number         text,
+  created_at        timestamptz DEFAULT now()
+);
+
+-- PERFILES DE ESTUDIANTE
+CREATE TABLE student_profiles (
+  id              uuid PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  billing_model   text CHECK (billing_model IN ('package', 'monthly')) DEFAULT 'package',
+  parent_name     text,
+  parent_phone    text,
+  parent_email    text,
+  notes           text,
+  created_at      timestamptz DEFAULT now()
+);
+
+-- CATEGORÍAS DE SERVICIO (configurable por admin)
+CREATE TABLE service_categories (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name            text NOT NULL,
+  format          text CHECK (format IN ('individual', 'group')) NOT NULL,
+  modality        text CHECK (modality IN ('in_studio', 'at_home')) NOT NULL,
+  discipline      text,
+  student_price   numeric(10,2) NOT NULL,
+  teacher_rate    numeric(10,2) NOT NULL,
+  is_active       boolean DEFAULT true,
+  created_at      timestamptz DEFAULT now()
+);
+
+-- CLASES AGENDADAS (tabla central)
+CREATE TABLE scheduled_classes (
+  id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  teacher_id            uuid REFERENCES users(id) NOT NULL,
+  student_id            uuid REFERENCES users(id),      -- null para clases grupales
+  service_category_id   uuid REFERENCES service_categories(id) NOT NULL,
+  scheduled_at          timestamptz NOT NULL,
+  duration_minutes      int DEFAULT 60,
+  location              text,
+  notes                 text,
+  is_recurring          boolean DEFAULT false,
+  recurrence_rule       text,
+  parent_class_id       uuid REFERENCES scheduled_classes(id),
+  class_type            text CHECK (class_type IN ('regular', 'makeup')) DEFAULT 'regular',
+  is_group              boolean DEFAULT false,
+  max_students          int,
+  status                text CHECK (status IN (
+                          'scheduled', 'confirmed', 'cancelled',
+                          'makeup_pending', 'dispute', 'dispute_resolved', 'no_show'
+                        )) DEFAULT 'scheduled',
+  confirmed_by_teacher_at     timestamptz,
+  confirmed_by_student_at     timestamptz,
+  student_confirmation        text CHECK (student_confirmation IN ('confirmed', 'denied')),
+  cancelled_by          uuid REFERENCES users(id),
+  cancelled_at          timestamptz,
+  cancellation_reason   text,
+  dispute_reason        text,
+  dispute_resolved_by   uuid REFERENCES users(id),
+  dispute_resolved_at   timestamptz,
+  dispute_resolution    text,
+  teacher_paid          boolean DEFAULT false,
+  created_by            uuid REFERENCES users(id),
+  created_at            timestamptz DEFAULT now(),
+  updated_at            timestamptz DEFAULT now()
+);
+
+-- INSCRIPCIONES EN CLASES GRUPALES
+CREATE TABLE class_group_enrollments (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  class_id    uuid REFERENCES scheduled_classes(id) ON DELETE CASCADE,
+  student_id  uuid REFERENCES users(id) NOT NULL,
+  enrolled_at timestamptz DEFAULT now(),
+  enrolled_by uuid REFERENCES users(id),
+  is_active   boolean DEFAULT true,
+  UNIQUE(class_id, student_id)
+);
+
+-- REGISTROS DE ASISTENCIA (granular, por estudiante por clase)
+CREATE TABLE attendance_records (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  class_id    uuid REFERENCES scheduled_classes(id) ON DELETE CASCADE,
+  student_id  uuid REFERENCES users(id) NOT NULL,
+  status      text CHECK (status IN ('present', 'absent', 'late', 'pending')) DEFAULT 'pending',
+  marked_by   uuid REFERENCES users(id),
+  marked_at   timestamptz,
+  notes       text,
+  created_at  timestamptz DEFAULT now(),
+  UNIQUE(class_id, student_id)
+);
+
+-- PAQUETES DE CLASES
+CREATE TABLE class_packages (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  student_id      uuid REFERENCES users(id) NOT NULL,
+  total_classes   int NOT NULL,
+  used_classes    int DEFAULT 0,
+  paid_amount     numeric(10,2) NOT NULL,
+  paid_at         timestamptz,
+  expires_at      timestamptz,
+  is_active       boolean DEFAULT true,
+  created_by      uuid REFERENCES users(id),
+  created_at      timestamptz DEFAULT now()
+);
+
+-- PLANES MENSUALES
+CREATE TABLE monthly_plans (
+  id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  student_id            uuid REFERENCES users(id) NOT NULL,
+  service_category_id   uuid REFERENCES service_categories(id),
+  classes_per_month     int NOT NULL,
+  monthly_price         numeric(10,2) NOT NULL,
+  start_date            date NOT NULL,
+  end_date              date,
+  is_active             boolean DEFAULT true,
+  created_at            timestamptz DEFAULT now()
+);
+
+-- PERÍODOS DE NÓMINA
+CREATE TABLE payroll_periods (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  period_start    date NOT NULL,
+  period_end      date NOT NULL,
+  status          text CHECK (status IN ('open', 'closed', 'approved', 'paid')) DEFAULT 'open',
+  closed_at       timestamptz,
+  approved_by     uuid REFERENCES users(id),
+  approved_at     timestamptz,
+  created_at      timestamptz DEFAULT now()
+);
+
+-- NÓMINA POR PROFESOR
+CREATE TABLE teacher_payroll (
+  id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  period_id         uuid REFERENCES payroll_periods(id) NOT NULL,
+  teacher_id        uuid REFERENCES users(id) NOT NULL,
+  total_classes     int NOT NULL,
+  gross_amount      numeric(10,2) NOT NULL,
+  status            text CHECK (status IN ('pending', 'approved', 'paid')) DEFAULT 'pending',
+  payment_method    text,
+  payment_reference text,
+  paid_at           timestamptz,
+  approved_by       uuid REFERENCES users(id),
+  notes             text,
+  created_at        timestamptz DEFAULT now()
+);
+
+-- DETALLE DE NÓMINA (snapshot de tarifas)
+CREATE TABLE teacher_payroll_detail (
+  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  payroll_id      uuid REFERENCES teacher_payroll(id) ON DELETE CASCADE,
+  class_id        uuid REFERENCES scheduled_classes(id),
+  category_name   text NOT NULL,      -- SNAPSHOT — no referencia
+  teacher_rate    numeric(10,2) NOT NULL,  -- SNAPSHOT — no referencia
+  created_at      timestamptz DEFAULT now()
+);
+
+-- NOTIFICACIONES
+CREATE TABLE notifications (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id     uuid REFERENCES users(id) NOT NULL,
+  type        text NOT NULL,
+  title       text NOT NULL,
+  body        text NOT NULL,
+  channel     text CHECK (channel IN ('in_app', 'whatsapp', 'email')) NOT NULL,
+  status      text CHECK (status IN ('pending', 'sent', 'failed')) DEFAULT 'pending',
+  sent_at     timestamptz,
+  metadata    jsonb,
+  created_at  timestamptz DEFAULT now()
+);
+
+-- AUDIT LOG
+CREATE TABLE audit_log (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_id      uuid REFERENCES users(id),
+  action        text NOT NULL,
+  entity_type   text NOT NULL,
+  entity_id     uuid NOT NULL,
+  before_data   jsonb,
+  after_data    jsonb,
+  ip_address    text,
+  created_at    timestamptz DEFAULT now()
+);
+```
+
+## RLS — Row Level Security obligatoria
+
+```sql
+-- Habilitar RLS en TODAS las tablas
+ALTER TABLE scheduled_classes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE attendance_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE class_group_enrollments ENABLE ROW LEVEL SECURITY;
+ALTER TABLE teacher_payroll ENABLE ROW LEVEL SECURITY;
+ALTER TABLE class_packages ENABLE ROW LEVEL SECURITY;
+-- (repetir para todas las tablas)
+
+-- Profesores solo ven sus clases
+CREATE POLICY "teachers_see_own_classes" ON scheduled_classes
+  FOR SELECT USING (
+    auth.uid() = teacher_id OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Estudiantes solo ven sus clases (individuales o grupales vía enrollments)
+CREATE POLICY "students_see_own_classes" ON scheduled_classes
+  FOR SELECT USING (
+    auth.uid() = student_id OR
+    EXISTS (
+      SELECT 1 FROM class_group_enrollments
+      WHERE class_id = scheduled_classes.id AND student_id = auth.uid()
+    ) OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Solo admin escribe en clases
+CREATE POLICY "admin_writes_classes" ON scheduled_classes
+  FOR ALL USING (
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Profesores ven y escriben asistencia de sus clases
+CREATE POLICY "teacher_manages_attendance" ON attendance_records
+  FOR ALL USING (
+    EXISTS (
+      SELECT 1 FROM scheduled_classes
+      WHERE id = attendance_records.class_id AND teacher_id = auth.uid()
+    ) OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Estudiantes solo ven su propia asistencia
+CREATE POLICY "students_see_own_attendance" ON attendance_records
+  FOR SELECT USING (
+    auth.uid() = student_id OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Profesores solo ven su propia nómina
+CREATE POLICY "teachers_see_own_payroll" ON teacher_payroll
+  FOR SELECT USING (
+    auth.uid() = teacher_id OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+```
+
+## Reglas críticas de DB
+
+1. **Snapshots en nómina**: `teacher_payroll_detail` guarda `teacher_rate` como valor, nunca como FK
+2. **Migraciones**: nunca modificar una ya aplicada — crear nueva con `YYYYMMDD_descripcion.sql`
+3. **Precios**: siempre `numeric(10,2)` — nunca `float`
+4. **Estados**: siempre con `CHECK` constraint — nunca enums de PostgreSQL
+5. **Habilitar Realtime** en Supabase Dashboard para: `scheduled_classes`, `attendance_records`
+6. **Índices requeridos**:
+```sql
+CREATE INDEX idx_classes_teacher ON scheduled_classes(teacher_id);
+CREATE INDEX idx_classes_student ON scheduled_classes(student_id);
+CREATE INDEX idx_classes_status ON scheduled_classes(status);
+CREATE INDEX idx_classes_scheduled_at ON scheduled_classes(scheduled_at);
+CREATE INDEX idx_attendance_class ON attendance_records(class_id);
+CREATE INDEX idx_attendance_student ON attendance_records(student_id);
+```

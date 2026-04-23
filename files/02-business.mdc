@@ -1,0 +1,126 @@
+---
+description: Reglas de negocio del estudio — fuente de verdad. SIEMPRE activo.
+alwaysApply: true
+---
+
+# Reglas de Negocio — Estudio de Música
+
+## Estados de clase y transiciones válidas
+
+```typescript
+// ÚNICO mapa de transiciones permitidas — nunca implementar una que no esté aquí
+export const CLASS_TRANSITIONS: Record<ClassStatus, ClassStatus[]> = {
+  scheduled:        ['confirmed', 'cancelled', 'no_show'],
+  confirmed:        ['dispute'],           // solo si estudiante niega
+  cancelled:        ['makeup_pending'],
+  makeup_pending:   ['scheduled'],         // cuando admin agenda la reposición
+  no_show:          [],                    // estado final
+  dispute:          ['dispute_resolved'],  // SOLO admin puede resolver
+  dispute_resolved: [],                    // estado final
+};
+
+export type ClassStatus =
+  | 'scheduled'
+  | 'confirmed'
+  | 'cancelled'
+  | 'makeup_pending'
+  | 'no_show'
+  | 'dispute'
+  | 'dispute_resolved';
+```
+
+## Regla de pago al profesor
+- ✅ Paga: `confirmed` | `dispute_resolved` (con resolución favorable)
+- ❌ No paga: `cancelled` | `no_show` | `dispute` | `makeup_pending` | `scheduled`
+- Las clases de reposición (`class_type = 'makeup'`) pagan igual que regulares cuando están `confirmed`
+- El `teacher_rate` se toma como **snapshot** al momento de confirmar — nunca dinámico
+
+## Regla de saldo del estudiante
+- ✅ Descuenta: solo clases en `confirmed`
+- ❌ No descuenta: cancelaciones, reposiciones pendientes, disputas
+- Alerta de saldo bajo: cuando quedan ≤ 2 clases en el paquete activo
+
+## Cancelaciones
+```typescript
+const CANCELLATION_RULES = {
+  quién_puede:  {
+    admin:      'siempre',
+    teacher:    'registra y notifica al admin automáticamente',
+    student:    'solo puede solicitar — el admin registra',
+  },
+  consecuencias: {
+    teacher_payment:    'ninguno',
+    student_balance:    'no descuenta',
+    nuevo_estado:       'makeup_pending',
+    notificar:          ['admin', 'teacher', 'student'],
+  }
+} as const;
+```
+
+## Confirmación de asistencia — flujo completo
+
+### Clases en sede (presencial con múltiples estudiantes)
+1. El profesor abre la vista de "pasar lista"
+2. Ve la lista de todos los estudiantes inscritos en esa clase
+3. Marca cada uno como: **Presente** | **Ausente** | **Tardanza**
+4. Confirma el pase de lista → el sistema procesa cada estudiante individualmente
+5. Los presentes: clase pasa a `confirmed` (genera pago y descuenta saldo)
+6. Los ausentes: clase pasa a `no_show` (no paga, no descuenta)
+7. El admin y los padres ven el resultado en tiempo real
+
+### Clases individuales / remotas
+1. Profesor dicta la clase
+2. Profesor confirma desde su vista: "Clase realizada"
+3. Clase pasa a `confirmed`
+4. Estudiante recibe notificación y puede confirmar o negar
+5. Si niega → `dispute` → admin resuelve
+
+## Disputa
+1. Profesor marca clase como realizada → `confirmed`
+2. Estudiante marca como NO realizada → `dispute`
+3. Sistema notifica al admin con prioridad CRÍTICA (alerta visible inmediata)
+4. Admin investiga y resuelve → `dispute_resolved` con notas
+5. Admin decide si el profesor recibe pago o no
+
+## Nómina quincenal
+- **Corte 1:** día 1–15 de cada mes
+- **Corte 2:** día 16–último día del mes
+- Solo clases `confirmed` o `dispute_resolved` se incluyen
+- Clases en `dispute` → excluidas hasta resolución → se liquidan en el siguiente período
+- El sistema genera el resumen automáticamente al cerrar el período
+- Admin revisa → aprueba → registra pago → profesor recibe notificación
+
+## Modelos en transición (el sistema soporta ambos simultáneamente)
+
+### Cobro al estudiante
+| Modelo | Estado | Descripción |
+|--------|--------|-------------|
+| `package` | **Actual** | Paquete prepagado de N clases |
+| `monthly` | **Futuro** | Mensualidad fija con N clases incluidas |
+
+### Pago al profesor
+| Modelo | Estado | Descripción |
+|--------|--------|-------------|
+| `per_class` | **Actual** | Valor fijo por clase confirmada según categoría |
+| `fixed_salary` | **Futuro** | Salario fijo mensual |
+
+## Permisos por rol
+
+| Acción | Admin | Profesor | Estudiante |
+|--------|-------|----------|------------|
+| Crear/editar clases | ✅ | ❌ | ❌ |
+| Pasar lista (asistencia grupal) | ✅ | ✅ | ❌ |
+| Confirmar clase individual | ✅ | ✅ | ❌ |
+| Negar clase realizada | ✅ | ✅ | ✅ |
+| Registrar cancelación | ✅ | ✅ (notifica admin) | ❌ |
+| Agendar reposición | ✅ | ❌ | ❌ |
+| Ver nómina | ✅ (todas) | ✅ (propia) | ❌ |
+| Resolver disputas | ✅ | ❌ | ❌ |
+| Ver panel tiempo real | ✅ | ✅ (propio) | ❌ |
+
+## Audit log obligatorio — siempre registrar cuando:
+- Una clase cambia de estado
+- Se aprueba o registra pago de nómina
+- Se resuelve una disputa
+- Se crea o modifica una categoría de servicio
+- Se pasa lista en una clase grupal

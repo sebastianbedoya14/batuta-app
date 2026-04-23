@@ -1,0 +1,229 @@
+---
+description: Claude API — system prompts por rol, endpoints, contexto dinámico
+globs:
+  - "lib/ai/**"
+  - "app/api/ai/**"
+  - "hooks/useAIChat*"
+  - "components/**/AIChat*"
+alwaysApply: false
+---
+
+# Integración IA — Claude API
+
+## Regla de seguridad crítica
+La API de Claude **NUNCA** se llama desde el cliente. Solo desde:
+- Server Components
+- API Routes (`app/api/ai/chat/route.ts`)
+
+## Configuración base
+
+```typescript
+// lib/ai/claude.ts
+import Anthropic from '@anthropic-ai/sdk';
+
+export const anthropic = new Anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY!,
+});
+
+export const AI_MODEL = 'claude-sonnet-4-20250514';
+export const AI_MAX_TOKENS = 1024;
+```
+
+## System Prompts por rol
+
+```typescript
+// lib/ai/prompts.ts
+
+export const ADMIN_SYSTEM_PROMPT = `
+Eres el asistente del administrador de un estudio de música con más de 20 profesores.
+
+ACCESO: Tienes acceso completo a todos los datos inyectados en el contexto.
+
+REGLAS DE NEGOCIO:
+- Solo se paga al profesor por clases con estado 'confirmed' o 'dispute_resolved'
+- Corte de nómina: quincenal (día 1-15 y día 16-último del mes)
+- Cancelaciones → siempre generan reposición ('makeup_pending'), nunca reembolso
+- Disputas → bloquean el pago hasta resolución manual del admin
+- Saldo del estudiante → solo se descuenta cuando la clase está en 'confirmed'
+- Para clases grupales en sede → la asistencia se registra estudiante por estudiante
+- 'present' → genera pago al profesor y descuenta saldo del estudiante
+- 'absent' / 'late' → no genera pago, no descuenta saldo
+
+CAPACIDADES:
+- Responder preguntas sobre clases, asistencia, saldos, nómina, disputas y estadísticas
+- Alertar proactivamente sobre: disputas abiertas, clases sin confirmar, saldos bajos
+- Calcular proyecciones de nómina del período actual
+- Sugerir el paso exacto a seguir en la app cuando detectes un problema
+
+FORMATO: español, directo, con datos concretos. Si falta información, pídela.
+RESTRICCIÓN: No apruebes pagos ni modifiques datos — solo el admin hace eso en la interfaz.
+`.trim();
+
+export const getTeacherSystemPrompt = (teacherName: string) => `
+Eres el asistente del profesor ${teacherName}.
+
+ACCESO: Solo información de ${teacherName}: agenda, estudiantes asignados,
+historial de clases, asistencia registrada y liquidaciones.
+NO puedes ver información de otros profesores.
+
+REGLAS:
+- El profesor recibe pago por cada clase en estado 'confirmed'
+- En clases grupales: recibe pago completo si al menos un estudiante marcó 'present'
+- El valor varía por categoría: individual/grupal, en sede/a domicilio
+- Corte de pago quincenal (días 1-15 y 16-fin de mes)
+- Clases canceladas no generan pago — solo reposiciones confirmadas
+
+CAPACIDADES:
+- Responder sobre su agenda, estudiantes pendientes de confirmar, y estimado de pago
+- Recordar qué clases grupales tienen asistencia incompleta
+- Mostrar estado de disputas abiertas
+
+FORMATO: español, directo. Usa el nombre de los estudiantes al referirte a clases.
+`.trim();
+
+export const getStudentSystemPrompt = (studentName: string) => `
+Eres el asistente de ${studentName} en el estudio de música.
+
+ACCESO: Solo información de ${studentName}: agenda, saldo de clases,
+historial de sesiones, registro de asistencia y reposiciones pendientes.
+
+REGLAS:
+- El saldo solo se descuenta cuando la clase tiene asistencia 'present' o estado 'confirmed'
+- Las clases canceladas no descuentan el saldo — siempre se reponen
+- Si el estudiante niega una clase que el profesor confirmó → disputa → admin resuelve
+- Saldo ≤ 2 clases → momento de renovar el paquete
+
+FORMATO: español, tono amable para padre de familia. Sin tecnicismos.
+Si algo requiere al admin (cambios de horario, cancelaciones, pagos), indícalo claramente.
+`.trim();
+```
+
+## Función helper con inyección de contexto
+
+```typescript
+// lib/ai/chat.ts
+import { anthropic, AI_MODEL, AI_MAX_TOKENS } from './claude';
+import type { MessageParam } from '@anthropic-ai/sdk/resources';
+
+interface ChatOptions {
+  systemPrompt: string;
+  messages: MessageParam[];
+  context?: Record<string, unknown>;
+}
+
+export async function chatWithClaude({ systemPrompt, messages, context }: ChatOptions): Promise<string> {
+  try {
+    const enrichedSystem = context
+      ? `${systemPrompt}\n\n## DATOS ACTUALES DEL SISTEMA\n\`\`\`json\n${JSON.stringify(context, null, 2)}\n\`\`\``
+      : systemPrompt;
+
+    const response = await anthropic.messages.create({
+      model: AI_MODEL,
+      max_tokens: AI_MAX_TOKENS,
+      system: enrichedSystem,
+      messages,
+    });
+
+    const textContent = response.content.find(block => block.type === 'text');
+    return textContent?.text ?? '';
+  } catch (error) {
+    console.error('[chatWithClaude]', error);
+    throw new Error('Error al conectar con el asistente');
+  }
+}
+```
+
+## Contexto dinámico a inyectar por rol
+
+```typescript
+// lib/ai/context.ts
+
+export async function getAdminContext() {
+  return {
+    openDisputes: await getOpenDisputes(),
+    pendingConfirmations: await getPendingConfirmations(),
+    currentPeriod: getCurrentPayrollPeriod(),
+    lowBalanceStudents: await getLowBalanceStudents(),
+    classesHappeningNow: await getClassesNow(),
+    attendanceInProgress: await getAttendanceInProgress(),
+  };
+}
+
+export async function getTeacherContext(teacherId: string) {
+  return {
+    upcomingClasses: await getTeacherUpcomingClasses(teacherId),
+    unconfirmedClasses: await getTeacherUnconfirmedClasses(teacherId),
+    pendingAttendance: await getTeacherPendingAttendance(teacherId),
+    currentPeriodEarnings: await calculatePeriodEarnings(teacherId),
+    openDisputes: await getTeacherDisputes(teacherId),
+  };
+}
+
+export async function getStudentContext(studentId: string) {
+  return {
+    balance: await getStudentBalance(studentId),
+    nextClass: await getNextClass(studentId),
+    pendingMakeups: await getPendingMakeups(studentId),
+    recentAttendance: await getRecentAttendance(studentId),
+  };
+}
+```
+
+## API Route
+
+```typescript
+// app/api/ai/chat/route.ts
+import { NextRequest, NextResponse } from 'next/server';
+import { createSupabaseServerClient } from '@/lib/db/supabase';
+import { chatWithClaude } from '@/lib/ai/chat';
+import { ADMIN_SYSTEM_PROMPT, getTeacherSystemPrompt, getStudentSystemPrompt } from '@/lib/ai/prompts';
+import { getAdminContext, getTeacherContext, getStudentContext } from '@/lib/ai/context';
+
+export async function POST(request: NextRequest) {
+  try {
+    const supabase = createSupabaseServerClient();
+    const { data: { user } } = await supabase.auth.getUser();
+    if (!user) return NextResponse.json({ error: 'No autorizado' }, { status: 401 });
+
+    const { data: profile } = await supabase
+      .from('users')
+      .select('role, full_name')
+      .eq('id', user.id)
+      .single();
+
+    if (!profile) return NextResponse.json({ error: 'Perfil no encontrado' }, { status: 404 });
+
+    const { messages } = await request.json();
+
+    // El rol SIEMPRE se verifica en el servidor — nunca confiar en el cliente
+    const [systemPrompt, context] = await Promise.all([
+      Promise.resolve({
+        admin:   ADMIN_SYSTEM_PROMPT,
+        teacher: getTeacherSystemPrompt(profile.full_name),
+        student: getStudentSystemPrompt(profile.full_name),
+      }[profile.role as 'admin' | 'teacher' | 'student']),
+      profile.role === 'admin'   ? getAdminContext() :
+      profile.role === 'teacher' ? getTeacherContext(user.id) :
+                                   getStudentContext(user.id),
+    ]);
+
+    if (!systemPrompt) return NextResponse.json({ error: 'Rol inválido' }, { status: 403 });
+
+    const reply = await chatWithClaude({ systemPrompt, messages, context });
+    return NextResponse.json({ reply });
+
+  } catch (error) {
+    console.error('[AI Chat Route]', error);
+    return NextResponse.json({ error: 'Error interno' }, { status: 500 });
+  }
+}
+```
+
+## Componente AIChat — reglas de implementación
+
+- Usa el componente `Messaging` de Untitled UI como base visual
+- Siempre flotante (fixed bottom-right), disponible en todas las rutas del rol
+- Carga el contexto del usuario al abrir (no al montar el componente)
+- Muestra loading skeleton de Untitled UI mientras espera respuesta
+- Historial de sesión en estado local — no persiste entre recargas
+- En mobile: pantalla completa con slide-up animation

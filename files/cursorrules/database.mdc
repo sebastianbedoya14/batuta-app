@@ -1,0 +1,127 @@
+---
+description: Reglas de base de datos — Supabase, Prisma, RLS y migraciones
+globs:
+  - "prisma/**"
+  - "supabase/**"
+  - "lib/db/**"
+  - "types/database.ts"
+alwaysApply: false
+---
+
+# Reglas de Base de Datos
+
+## Supabase + Prisma
+- Supabase es la fuente de verdad — Prisma es el ORM para queries tipadas
+- Usa `supabase.ts` para el cliente del lado servidor y el lado cliente por separado
+- Nunca uses el `service_role` key en el cliente (browser)
+- Siempre usa el cliente de servidor para operaciones de escritura críticas
+
+```typescript
+// lib/db/supabase.ts — patrón correcto
+import { createServerClient } from '@supabase/ssr'
+import { createBrowserClient } from '@supabase/ssr'
+
+// Cliente servidor (para Server Components y API Routes)
+export function createSupabaseServerClient() {
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    { cookies }
+  )
+}
+
+// Cliente browser (para Client Components)
+export function createSupabaseBrowserClient() {
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+  )
+}
+```
+
+## Tablas del esquema (referencia rápida)
+```
+users                  — todos los usuarios con su rol
+teacher_profiles       — datos extra del profesor (banco, instrumentos, modelo de pago)
+student_profiles       — datos extra del estudiante (padre, modelo de cobro)
+service_categories     — categorías de clase con precios (configurable por admin)
+scheduled_classes      — el corazón del sistema: cada clase con su estado
+class_packages         — paquetes de clases prepagados por estudiante
+monthly_plans          — planes de mensualidad (modelo futuro)
+payroll_periods        — períodos quincenales de nómina
+teacher_payroll        — liquidación por profesor por período
+teacher_payroll_detail — detalle clase a clase de cada liquidación
+notifications          — cola de notificaciones pendientes y enviadas
+audit_log              — historial de cambios críticos
+```
+
+## Row Level Security — obligatorio en todas las tablas
+
+```sql
+-- Patrón base para tablas con teacher_id
+CREATE POLICY "teachers_see_own_data" ON {tabla}
+  FOR SELECT USING (
+    auth.uid() = teacher_id OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Patrón base para tablas con student_id  
+CREATE POLICY "students_see_own_data" ON {tabla}
+  FOR SELECT USING (
+    auth.uid() = student_id OR
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+
+-- Solo admin puede escribir en tablas críticas
+CREATE POLICY "admin_full_access" ON {tabla}
+  FOR ALL USING (
+    EXISTS (SELECT 1 FROM users WHERE id = auth.uid() AND role = 'admin')
+  );
+```
+
+## Reglas de migraciones
+- Nunca modifiques una migración ya aplicada — crea una nueva
+- Naming: `YYYYMMDD_descripcion_corta.sql`
+- Siempre incluye el `DOWN` migration comentado al final del archivo
+- Las columnas de precio/tarifa son siempre `numeric(10,2)` — nunca `float`
+- Las columnas de estado usan `CHECK` constraints — nunca enums de PostgreSQL (difíciles de migrar)
+
+## Snapshots en nómina
+Al crear `teacher_payroll_detail`, SIEMPRE guarda el snapshot de la tarifa:
+```typescript
+// ✅ Correcto — guarda el valor actual, no la referencia
+{
+  class_id: class.id,
+  category_name: class.serviceCategory.name,  // snapshot
+  teacher_rate: class.serviceCategory.teacher_rate,  // snapshot
+}
+
+// ❌ Incorrecto — si la tarifa cambia en el futuro, el histórico se corrompe
+{
+  class_id: class.id,
+  service_category_id: class.service_category_id,  // referencia que puede cambiar
+}
+```
+
+## Queries frecuentes — usar estos patrones
+
+```typescript
+// Clases confirmadas de un profesor en un período
+const confirmedClasses = await prisma.scheduledClass.findMany({
+  where: {
+    teacher_id: teacherId,
+    status: { in: ['confirmed', 'dispute_resolved'] },
+    scheduled_at: { gte: periodStart, lte: periodEnd },
+  },
+  include: { service_category: true },
+});
+
+// Saldo de un estudiante (modelo paquete)
+const activePackage = await prisma.classPackage.findFirst({
+  where: { student_id: studentId, is_active: true },
+  orderBy: { created_at: 'desc' },
+});
+const balance = activePackage 
+  ? activePackage.total_classes - activePackage.used_classes 
+  : 0;
+```

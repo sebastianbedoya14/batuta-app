@@ -1,0 +1,93 @@
+---
+description: Reglas core — stack, TypeScript, convenciones. SIEMPRE activo.
+alwaysApply: true
+---
+
+# Studio App — Reglas Core
+
+## Identidad del proyecto
+App SaaS de gestión para estudio de música con 20+ profesores.
+Tres actores: **Admin** (control total), **Profesor** (ejecutor, vista propia), **Estudiante** (consumidor, vista propia).
+Énfasis en: monitoreo en tiempo real de clases, confirmación de asistencia (en sede y remota), transparencia tripartita, y nómina quincenal automática.
+
+## Stack obligatorio — no instalar alternativas sin consultar
+
+| Capa | Tecnología | Versión |
+|------|-----------|---------|
+| Framework | Next.js App Router | 14+ |
+| Lenguaje | TypeScript strict | 5+ |
+| UI Library | **Untitled UI React** | latest |
+| Estilos | Tailwind CSS v4 + React Aria | v4.2 |
+| Base de datos | Supabase (PostgreSQL) | latest |
+| Auth | Supabase Auth | latest |
+| Tiempo real | **Supabase Realtime** | latest |
+| ORM | Prisma | latest |
+| IA | **Anthropic Claude API** | claude-sonnet-4-20250514 |
+| Email | Resend | latest |
+| WhatsApp | Twilio | latest |
+| Deploy | Vercel | latest |
+| Package manager | npm | — |
+
+## Untitled UI — reglas de uso
+
+```bash
+# Instalación inicial
+npx untitledui@latest init --nextjs
+
+# Agregar componente específico
+npx untitledui@latest add [nombre-componente]
+```
+
+- **Usar siempre componentes de Untitled UI** antes de crear uno custom
+- Si un componente de Untitled UI existe, NO crear uno equivalente desde cero
+- Los tokens de color son `--color-bg-primary`, `--color-text-primary`, etc. — usar siempre los tokens, nunca colores hardcodeados
+- El sistema de iconos es `@untitledui/icons` — no instalar lucide-react ni heroicons
+- `cx()` de `utils/cx.ts` reemplaza a `clsx` y `cn` — usar siempre `cx()`
+- Untitled UI usa React Aria para accesibilidad — no agregar aria-* manualmente donde ya lo maneja
+
+### Componentes Untitled UI clave para este proyecto
+```
+Sidebar navigations  → layout de cada rol
+Tables               → listas de clases, estudiantes, profesores
+Badges               → estado de clases (Confirmada, Cancelada, etc.)
+Activity feeds       → feed de eventos en tiempo real
+Metrics              → dashboard con KPIs
+Modals               → confirmaciones, cancelaciones, disputas
+Notifications        → centro de notificaciones
+Calendars            → vista de agenda
+Progress steps       → flujo de confirmación de asistencia
+Alerts               → disputas críticas, saldo bajo
+Toggles              → marcar asistencia en sede (lista de estudiantes)
+Loading indicators   → mientras llegan datos de Supabase Realtime
+```
+
+## TypeScript — reglas estrictas
+- **Cero `any`** — usar `unknown` + type narrowing si es necesario
+- Exportaciones nombradas siempre — `export default` solo en `page.tsx` y `layout.tsx`
+- Todas las funciones async con `try/catch` explícito
+- Tipos de dominio en `types/business.ts`, tipos de DB en `types/database.ts`
+- Nunca inferir tipos desde la DB en el frontend
+
+## Arquitectura
+- **Server Components por defecto** — `'use client'` solo cuando sea estrictamente necesario
+- Toda validación crítica en el servidor — nunca confiar solo en frontend
+- Lógica de negocio en `lib/business/` — los API routes solo orquestan
+- Lógica de tiempo real en `lib/realtime/` — los hooks solo suscriben
+- **Máximo 150 líneas por archivo** — si supera, dividir en módulos
+
+## Naming
+- Componentes: `PascalCase.tsx`
+- Utilidades/lib: `kebab-case.ts`
+- Variables/funciones: `camelCase`
+- Constantes globales: `UPPER_SNAKE_CASE`
+- Tablas DB: `snake_case` plural
+- Columnas DB: `snake_case`
+- Eventos Realtime: `tabla:accion` ej. `scheduled_classes:confirmed`
+
+## Cuándo preguntar antes de actuar
+- Decisión de arquitectura no cubierta aquí
+- Instalar librería nueva
+- Regla de negocio ambigua
+- Archivo superaría 150 líneas
+
+**Nunca inventes comportamiento de negocio. Si no está documentado, pregunta.**
